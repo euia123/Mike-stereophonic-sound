@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>リアルタイム立体音響システム</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            text-align: center;
+            background: #f0f2f5;
+            margin: 0;
+            padding: 20px;
+        }
+        h1 {
+            color: #333;
+            margin-bottom: 10px;
+        }
+        .instruction {
+            color: #666;
+            margin-bottom: 20px;
+        }
+        button {
+            padding: 12px 24px;
+            font-size: 16px;
+            font-weight: bold;
+            background-color: #007bff;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        button:hover {
+            background-color: #0056b3;
+        }
+        #canvas-container {
+            margin: 20px auto;
+            position: relative;
+            width: 400px;
+            height: 400px;
+        }
+        canvas {
+            background: white;
+            border-radius: 50%;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.1);
+            cursor: move;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>リアルタイム立体音響ミキサー</h1>
+    <p class="instruction">※ ヘッドホンまたはイヤホンを必ず着用してテストしてください。</p>
+    <button id="start-btn">マイクの使用を開始する</button>
+
+    <div id="canvas-container">
+        <canvas id="stage" width="400" height="400"></canvas>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('stage');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('start-btn');
+
+        // 音響用システム変数
+        let audioCtx = null;
+        let panner = null;
+        let isAudioStarted = false;
+
+        // 座標初期値（キャンバスの中心を 0, 0 とする）
+        const centerX = canvas.width / 2;
+        const centerY = canvas.height / 2;
+        
+        // 赤い点（音源）の初期位置
+        let sourceX = 0;
+        let sourceY = -120; // 初期値は頭の少し前方（画面上側）
+
+        let isDragging = false;
+
+        // 1. 画面の描画関数（上から見た頭型と赤い点）
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // 基準線（グリッド）
+            ctx.strokeStyle = '#e9ecef';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(centerX, 0); ctx.lineTo(centerX, canvas.height);
+            ctx.moveTo(0, centerY); ctx.lineTo(canvas.width, centerY);
+            ctx.stroke();
+
+            // 頭の輪郭（上から見た図）
+            ctx.fillStyle = '#ffe0bd';
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, 80, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#d4a373';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            // 鼻（上が前方であることを示す）
+            ctx.fillStyle = '#ffe0bd';
+            ctx.beginPath();
+            ctx.moveTo(centerX - 15, centerY - 75);
+            ctx.lineTo(centerX, centerY - 105);
+            ctx.lineTo(centerX + 15, centerY - 75);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+
+            // 左耳
+            ctx.fillStyle = '#ffe0bd';
+            ctx.beginPath();
+            ctx.arc(centerX - 85, centerY, 12, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+
+            // 右耳
+            ctx.fillStyle = '#ffe0bd';
+            ctx.beginPath();
+            ctx.arc(centerX + 85, centerY, 12, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+
+            // 赤い点（音源）の描画
+            const drawX = centerX + sourceX;
+            const drawY = centerY + sourceY;
+
+            // 音源の残響イメージ（同心円）
+            ctx.strokeStyle = 'rgba(255, 0, 0, 0.2)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(drawX, drawY, 15, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // 音源本体
+            ctx.fillStyle = '#ff0000';
+            ctx.beginPath();
+            ctx.arc(drawX, drawY, 10, 0, Math.PI * 2);
+            ctx.fill();
+            boxShadow = ctx.shadowBlur = 10;
+            ctx.shadowColor = "rgba(255, 0, 0, 0.5)";
+            ctx.fill();
+            ctx.shadowBlur = 0; // シャドウのリセット
+        }
+
+        // 2. 音響空間の位置更新
+        function updatePannerPosition() {
+            if (!panner) return;
+
+            // Canvas上の座標をWeb Audio APIの3D空間座標に変換
+            // Web Audio API: Xは右がプラス、Yは上がプラス、Zは手前がプラス
+            // 画面のY軸（下方向がプラス）を、音響空間のZ軸（奥方向がマイナス）にマッピング
+            const x = sourceX / 80;  // 適切にスケールダウン
+            const z = sourceY / 80;  // 画面の上＝頭の前方（-Z方向）
+
+            // リアルタイムに位置を変更（即座に反映させるため引数は0）
+            panner.positionX.setValueAtTime(x, audioCtx.currentTime);
+            panner.positionY.setValueAtTime(0, audioCtx.currentTime); // 高さは水平固定
+            panner.positionZ.setValueAtTime(z, audioCtx.currentTime);
+        }
+
+        // 3. オーディオの初期化とマイク入力の接続
+        async function initAudio() {
+            if (isAudioStarted) return;
+
+            try {
+                // マイクのストリームを取得
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: {
+                        echoCancellation: false, // 音質のためにエコーキャンセラをオフ
+                        noiseSuppression: false  // ノイズ抑制をオフ
+                    } 
+                });
+
+                // AudioContextの生成
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                
+                // マイク入力ノード
+                const source = audioCtx.createMediaStreamSource(stream);
+
+                // 立体音響（PannerNode）の設定
+                panner = audioCtx.createPanner();
+                panner.panningModel = 'HRTF'; // 高品質な立体音響アルゴリズム（頭部伝達関数）
+                panner.distanceModel = 'inverse';
+                panner.refDistance = 1;
+                panner.maxDistance = 1000;
+                panner.rolloffFactor = 1;
+
+                // 聴取者（リスナー）は常に中心(0,0,0)で前(0,0,-1)を向いている設定にする
+                if (audioCtx.listener.positionX) {
+                    audioCtx.listener.positionX.setValueAtTime(0, audioCtx.currentTime);
+                    audioCtx.listener.positionY.setValueAtTime(0, audioCtx.currentTime);
+                    audioCtx.listener.positionZ.setValueAtTime(0, audioCtx.currentTime);
+                    audioCtx.listener.forwardX.setValueAtTime(0, audioCtx.currentTime);
+                    audioCtx.listener.forwardY.setValueAtTime(0, audioCtx.currentTime);
+                    audioCtx.listener.forwardZ.setValueAtTime(-1, audioCtx.currentTime);
+                } else {
+                    // 古いブラウザ向けの互換性
+                    audioCtx.listener.setOrientation(0, 0, -1, 0, 1, 0);
+                }
+
+                // 初期位置を適用
+                updatePannerPosition();
+
+                // マイク -> 立体音響ノード -> スピーカー（イヤホン）
+                source.connect(panner);
+                panner.connect(audioCtx.destination);
+
+                isAudioStarted = true;
+                startBtn.textContent = "マイク録音中（立体音響有効）";
+                startBtn.style.backgroundColor = "#28a745";
+                startBtn.disabled = true;
+
+            } catch (err) {
+                console.error('マイクのアクセスに失敗しました:', err);
+                alert('マイクの許可が必要です。または、デバイスのマイク接続を確認してください。');
+            }
+        }
+
+        // 4. マウスタッチイベント（ドラッグ操作）
+        function setPositionFromEvent(e) {
+            const rect = canvas.getBoundingClientRect();
+            // キャンバス内のクリック座標を計算
+            const clientX = e.clientX || (e.touches && e.touches[0].clientX);
+            const clientY = e.clientY || (e.touches && e.touches[0].clientY);
+            
+            if(clientX === undefined || clientY === undefined) return;
+
+            const mX = clientX - rect.left;
+            const mY = clientY - rect.top;
+
+            // 中心からの相対座標に変換
+            sourceX = mX - centerX;
+            sourceY = mY - centerY;
+
+            // 描画と音響の更新
+            draw();
+            updatePannerPosition();
+        }
+
+        // マウスイベント登録
+        canvas.addEventListener('mousedown', (e) => { isDragging = true; setPositionFromEvent(e); });
+        window.addEventListener('mousemove', (e) => { if (isDragging) setPositionFromEvent(e); });
+        window.addEventListener('mouseup', () => { isDragging = false; });
+
+        // スマホ用タッチイベント登録
+        canvas.addEventListener('touchstart', (e) => { isDragging = true; setPositionFromEvent(e); e.preventDefault(); }, {passive: false});
+        window.addEventListener('touchmove', (e) => { if (isDragging) { setPositionFromEvent(e); e.preventDefault(); } }, {passive: false});
+        window.addEventListener('touchend', () => { isDragging = false; });
+
+        // ボタンクリックで開始
+        startBtn.addEventListener('click', initAudio);
+
+        // 初回描画
+        draw();
+    </script>
+</body>
+</html>
